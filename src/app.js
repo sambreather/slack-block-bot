@@ -719,10 +719,6 @@ function infoText() {
     '*Your held messages*',
     '• `/block held`: see messages of yours that are being held, with *Send now* and *Delete* buttons',
     '',
-    '*Talk freely with someone during a team block*',
-    '• `/block pause` in a one-to-one DM: messages between you two go straight through until the block ends, and you both get notifications',
-    '• `/block resume` in that DM: turns the block back on',
-    '',
     '*During any block*',
     '• Add `!urgent` to a message to send it straight away. Anyone you @mention (or the person you’re DMing) gets notified, even if they’re in a block.',
     '• Messages with files or images can’t be held, so they go straight through.',
@@ -1063,6 +1059,25 @@ async function logRoster() {
   console.log(`${upgraded.length} of ${users.length} have reconnected since /block was added: ${upgraded.map((u) => u.userId).join(', ')}`);
 }
 
+// After a restart, carry on from messages already held, so new ones queue behind them in order.
+async function seedSlots() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let count = 0;
+  for (const u of store.allUsers()) {
+    try {
+      const { scheduled_messages: list = [] } = await new WebClient(u.token).chat.scheduledMessages.list({ limit: 100 });
+      for (const m of list) {
+        if (m.post_at <= nowSec) continue;
+        count++;
+        if ((lastSlot.get(m.channel_id) || 0) < m.post_at) lastSlot.set(m.channel_id, m.post_at);
+      }
+    } catch (err) {
+      console.error(`Could not read held messages for ${u.userId}:`, err.data?.error || err.message);
+    }
+  }
+  if (count) console.log(`Found ${count} held message(s) already queued`);
+}
+
 function publicUrl() {
   const d = process.env.PUBLIC_URL || (process.env.RAILWAY_PUBLIC_DOMAIN && `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`);
   return (d || '').replace(/\/$/, '');
@@ -1073,6 +1088,7 @@ function publicUrl() {
   await app.start(port);
   console.log(`Block Bot listening on ${port}; data in ${store.DATA_DIR}`);
   await logRoster().catch(console.error);
+  await seedSlots().catch(console.error);
   // If we (re)started mid-block, make sure everyone is quietened.
   await startTeamBlock().catch(console.error);
   await tickPersonal();
