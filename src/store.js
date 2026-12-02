@@ -132,7 +132,30 @@ function prunePersonalBlocks(nowIso) {
   if (changed) save(db);
 }
 
+// ---------------------------------------------------------------------------
+// DMs paused during a team block: { [channelId]: { users: [a, b], until: ISO, by } }
+// ---------------------------------------------------------------------------
+function pausedDms() {
+  return load().pausedDms || {};
+}
+
+function setPausedDm(channelId, entry) {
+  const db = load();
+  db.pausedDms = db.pausedDms || {};
+  db.pausedDms[channelId] = entry;
+  const now = new Date().toISOString();
+  for (const [id, e] of Object.entries(db.pausedDms)) if (e.until < now) delete db.pausedDms[id];
+  save(db);
+}
+
+function removePausedDm(channelId) {
+  const db = load();
+  if (db.pausedDms) delete db.pausedDms[channelId];
+  save(db);
+}
+
 module.exports = {
+  pausedDms, setPausedDm, removePausedDm,
   installationStore, allUsers, getUser, getBotToken, removeUser, DATA_DIR,
   personalAll, addPersonalBlock, updatePersonalBlock, cancelPersonalBlocks, prunePersonalBlocks,
 };

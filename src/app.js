@@ -116,6 +116,15 @@ function allowedPartnersOf(userId) {
   return ALLOWED_PAIRS.filter((p) => p.includes(userId)).map((p) => (p[0] === userId ? p[1] : p[0]));
 }
 
+// DMs paused with "/block pause" for the rest of the current team block.
+function activePausedDm(channelId, now = new Date()) {
+  const e = store.pausedDms()[channelId];
+  return e && Date.parse(e.until) > now.getTime() ? e : null;
+}
+function inPausedDm(userId, now = new Date()) {
+  return Object.values(store.pausedDms()).some((e) => e.users.includes(userId) && Date.parse(e.until) > now.getTime());
+}
+
 // ---------------------------------------------------------------------------
 // Who is blocked, and until when
 // ---------------------------------------------------------------------------
@@ -150,7 +159,7 @@ function effectiveEnd(userId, now = DateTime.now()) {
 function shouldBePaused(userId, now = DateTime.now()) {
   if (!effectiveEnd(userId, now)) return false;
   const inPersonal = activePersonal(now).some((a) => a.userId === userId);
-  return inPersonal || !allowedPartnersOf(userId).length;
+  return inPersonal || (!allowedPartnersOf(userId).length && !inPausedDm(userId));
 }
 
 async function quietUser(userId, token) {
@@ -161,7 +170,7 @@ async function quietUser(userId, token) {
   // from each other); everyone else's messages to them are still held. A personal block
   // still pauses them as normal.
   const inPersonal = activePersonal().some((a) => a.userId === userId);
-  const pause = inPersonal || !allowedPartnersOf(userId).length;
+  const pause = inPersonal || (!allowedPartnersOf(userId).length && !inPausedDm(userId));
   const client = new WebClient(token);
   const minutes = Math.max(1, Math.ceil(end.diffNow('minutes').minutes));
   try {
@@ -584,7 +593,7 @@ async function handleMessage(event, body) {
   const sender = store.getUser(event.user);
   if (isUrgent(event)) return handleUrgent(event, body, sender);
   let team = decide(event, { now, isAuthorisedSender: !!sender });
-  if ((team.action === 'hold' || team.action === 'nudge') && await isAllowedDm(event, body)) {
+  if ((team.action === 'hold' || team.action === 'nudge') && (activePausedDm(event.channel) || await isAllowedDm(event, body))) {
     team = { action: 'ignore' }; // allowed pair: team block doesn't apply to this DM
   }
 
@@ -709,6 +718,10 @@ function infoText() {
     '',
     '*Your held messages*',
     '• `/block held`: see messages of yours that are being held, with *Send now* and *Delete* buttons',
+    '',
+    '*Talk freely with someone during a team block*',
+    '• `/block pause` in a one-to-one DM: messages between you two go straight through until the block ends, and you both get notifications',
+    '• `/block resume` in that DM: turns the block back on',
     '',
     '*During any block*',
     '• Add `!urgent` to a message to send it straight away. Anyone you @mention (or the person you’re DMing) gets notified, even if they’re in a block.',
@@ -838,6 +851,129 @@ app.action('held_delete', async ({ ack, body, action, respond }) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// /block pause, /block resume: lift the team block for one 1:1 DM
+// ---------------------------------------------------------------------------
+async function dmOtherParty(channelId, user) {
+  const known = dmMembers.get(channelId);
+  if (known) return known.find((u) => u !== user.userId) || null;
+  if ((user.scopes || []).includes('im:read')) {
+    try {
+      const { channel } = await new WebClient(user.token).conversations.info({ channel: channelId });
+      if (channel?.is_im && channel.user) {
+        dmMembers.set(channelId, [user.userId, channel.user]);
+        return channel.user;
+      }
+      if (channel && !channel.is_im) return 'not-a-dm';
+    } catch (err) {
+      console.error('pause: conversations.info failed:', err.data?.error || err.message);
+    }
+  }
+  // Ask the other connected people's DM lists.
+  for (const u of store.allUsers()) {
+    if (u.userId === user.userId) continue;
+    const ids = await dmChannelsOf(u.userId);
+    if (ids.get(channelId) === user.userId) {
+      dmMembers.set(channelId, [user.userId, u.userId]);
+      return u.userId;
+    }
+  }
+  return null;
+}
+
+/** Tell someone something privately inside a DM (falls back to a bot DM). */
+async function tellInDm(channelId, userId, teamId, text) {
+  const u = store.getUser(userId);
+  if (u) {
+    try {
+      await new WebClient(u.token).chat.postEphemeral({ channel: channelId, user: userId, text });
+      return;
+    } catch { /* fall back */ }
+  }
+  await dmUser(userId, teamId, text);
+}
+
+/** Send anything held in this DM (by either person) straight away, in order. */
+async function releaseHeldInDm(channelId, userIds) {
+  const items = [];
+  for (const id of userIds) {
+    const u = store.getUser(id);
+    if (!u) continue;
+    try {
+      const { scheduled_messages: list = [] } = await new WebClient(u.token).chat.scheduledMessages.list({ channel: channelId, limit: 100 });
+      for (const m of list) items.push({ u, m });
+    } catch (err) {
+      console.error('pause: list held failed:', err.data?.error || err.message);
+    }
+  }
+  items.sort((a, b) => a.m.post_at - b.m.post_at);
+  let sent = 0;
+  for (const { u, m } of items) {
+    const client = new WebClient(u.token);
+    try {
+      await client.chat.deleteScheduledMessage({ channel: channelId, scheduled_message_id: m.id });
+      bypass.set(bypassKey(channelId, u.userId, m.text), Date.now() + 60 * 1000);
+      await client.chat.postMessage({ channel: channelId, text: m.text || ' ' });
+      sent++;
+    } catch (err) {
+      console.error('pause: release failed:', err.data?.error || err.message); // e.g. due within 60s: it'll send itself
+    }
+  }
+  return sent;
+}
+
+async function pauseDm(command, user, ack) {
+  const reply = (t) => ack({ response_type: 'ephemeral', text: t });
+  const channelId = command.channel_id;
+  const block = currentBlock();
+  if (!block) return reply('There’s no team block on right now, so there’s nothing to pause.');
+  if (!channelId.startsWith('D')) return reply('`/block pause` only works in a one-to-one DM. Type it in the DM you want to open up.');
+  const other = await dmOtherParty(channelId, user);
+  if (other === 'not-a-dm') return reply('`/block pause` only works in a one-to-one DM, not group DMs or channels.');
+  if (!other) {
+    return reply(`I couldn’t work out who this DM is with. Please ${connectLink().replace('Connect your account', 'reconnect your account')} once, then try again.`);
+  }
+  if (activePausedDm(channelId)) return reply(`This DM is already open until ${fmt(block.end)}. Type \`/block resume\` to block it again.`);
+
+  store.setPausedDm(channelId, { users: [user.userId, other], until: block.end.toUTC().toISO(), by: user.userId });
+  const until = fmt(block.end);
+  await reply(`:double_vertical_bar: Block paused for this DM until ${until}. Messages between you two go straight through and you’ll both get notifications. Everything else is still held. Type \`/block resume\` to block it again.`);
+  console.log(`${user.userId} paused the team block for DM ${channelId} with ${other}`);
+
+  const teamId = command.team_id;
+  const myName = await nameOf(user.userId, teamId);
+  await tellInDm(channelId, other, teamId, `:double_vertical_bar: ${myName} paused the block for this DM until ${until}. Messages between you two go straight through. Type \`/block resume\` to block it again.`);
+
+  // Notifications back on for both (unless someone's in their own personal block).
+  for (const id of [user.userId, other]) {
+    const u = store.getUser(id);
+    if (u && !shouldBePaused(id)) await unquietUser(id, u.token, { clearStatus: false });
+  }
+  const sent = await releaseHeldInDm(channelId, [user.userId, other]);
+  if (sent) console.log(`Released ${sent} held message(s) in ${channelId}`);
+}
+
+async function resumeDm(command, user, ack) {
+  const reply = (t) => ack({ response_type: 'ephemeral', text: t });
+  const channelId = command.channel_id;
+  const entry = activePausedDm(channelId);
+  if (!entry) return reply('This DM isn’t paused, so there’s nothing to resume.');
+  store.removePausedDm(channelId);
+  const block = currentBlock();
+  await reply(`:no_bell: Block is back on for this DM${block ? ` until ${fmt(block.end)}` : ''}.`);
+  console.log(`${user.userId} resumed the team block for DM ${channelId}`);
+  const other = entry.users.find((u) => u !== user.userId);
+  const teamId = command.team_id;
+  if (other) {
+    const myName = await nameOf(user.userId, teamId);
+    await tellInDm(channelId, other, teamId, `:no_bell: ${myName} turned the block back on for this DM${block ? ` until ${fmt(block.end)}` : ''}.`);
+  }
+  for (const id of entry.users) {
+    const u = store.getUser(id);
+    if (u && shouldBePaused(id)) await quietUser(id, u.token);
+  }
+}
+
 app.command('/block', async ({ command, ack }) => {
   const userId = command.user_id;
   const text = (command.text || '').trim();
@@ -850,6 +986,8 @@ app.command('/block', async ({ command, ack }) => {
   }
   if (/^(info|help|\?|guide|commands|how)$/.test(lower)) return reply(infoText());
   if (!text) return reply(`${helpText()}\n\n${listText(userId)}`);
+  if (/^(pause|unblock this|open|lift)$/.test(lower)) return pauseDm(command, user, ack);
+  if (/^(resume|unpause|reblock)$/.test(lower)) return resumeDm(command, user, ack);
   if (/^(list|status|show|mine)$/.test(lower)) return reply(listText(userId));
   if (/^(held|holding|queue|queued|scheduled|pending|messages)$/.test(lower)) {
     try {
