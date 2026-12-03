@@ -22,7 +22,7 @@ const { decide, isNewHumanMessage, canHold, isUrgent } = require('./policy');
 const { parseBlock, fmtTime, fmtRange } = require('./parse-block');
 const store = require('./store');
 
-const BOT_SCOPES = ['chat:write', 'im:write', 'users:read', 'commands'];
+const BOT_SCOPES = ['chat:write', 'im:write', 'users:read', 'commands', 'channels:read', 'channels:join', 'channels:manage'];
 const USER_SCOPES = [
   'chat:write',
   'dnd:write',
