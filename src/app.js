@@ -1059,6 +1059,8 @@ async function logRoster() {
   console.log(`Connected people (${names.length}): ${names.join(', ') || 'none'}`);
   const upgraded = users.filter((u) => (u.scopes || []).includes('im:read'));
   console.log(`${upgraded.length} of ${users.length} have reconnected since /block was added: ${upgraded.map((u) => u.userId).join(', ')}`);
+  const teams = JSON.parse(require('fs').readFileSync(require('path').join(store.DATA_DIR, 'installations.json'), 'utf8')).teams || {};
+  for (const t of Object.values(teams)) console.log(`Bot permissions: ${(t.bot?.scopes || []).join(',')}`);
 }
 
 // After a restart, carry on from messages already held, so new ones queue behind them in order.
