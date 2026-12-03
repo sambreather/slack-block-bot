@@ -86,6 +86,8 @@ const app = new App({
   ],
 });
 
+require('./add-to-all')(app);
+
 function page(title, body) {
   return `<!doctype html><meta charset="utf-8"><title>${title}</title>
 <body style="font-family:system-ui;max-width:520px;margin:15vh auto;padding:0 20px;line-height:1.5">
