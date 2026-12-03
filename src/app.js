@@ -1060,7 +1060,17 @@ async function logRoster() {
   const upgraded = users.filter((u) => (u.scopes || []).includes('im:read'));
   console.log(`${upgraded.length} of ${users.length} have reconnected since /block was added: ${upgraded.map((u) => u.userId).join(', ')}`);
   const teams = JSON.parse(require('fs').readFileSync(require('path').join(store.DATA_DIR, 'installations.json'), 'utf8')).teams || {};
-  for (const t of Object.values(teams)) console.log(`Bot permissions: ${(t.bot?.scopes || []).join(',')}`);
+  for (const t of Object.values(teams)) {
+    console.log(`Bot permissions: ${(t.bot?.scopes || []).join(',')}`);
+    if (t.bot?.userId && t.bot?.token) {
+      try {
+        const { user } = await new WebClient(t.bot.token).users.info({ user: t.bot.userId });
+        console.log(`Bot account name in Slack: name="${user.name}", real_name="${user.real_name}", display_name="${user.profile?.display_name}", profile.real_name="${user.profile?.real_name}"`);
+      } catch (err) {
+        console.error('Could not look up bot account:', err.data?.error || err.message);
+      }
+    }
+  }
 }
 
 // After a restart, carry on from messages already held, so new ones queue behind them in order.
