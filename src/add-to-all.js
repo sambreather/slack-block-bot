@@ -6,6 +6,15 @@
 // connection (user-token events), not through channels the bot is in, so the
 // bot joining public channels here doesn't change how blocks behave.
 
+// Channels /add-to-all never touches. Railway variable ADD_TO_ALL_SKIP,
+// channel names separated by commas, e.g. "pitching, old-client".
+const SKIP = new Set(
+  (process.env.ADD_TO_ALL_SKIP || '')
+    .split(',')
+    .map((n) => n.trim().replace(/^#/, '').toLowerCase())
+    .filter(Boolean),
+);
+
 module.exports = function registerAddToAll(app) {
   app.command('/add-to-all', async ({ command, ack, respond, client, logger }) => {
     await ack();
@@ -48,8 +57,13 @@ module.exports = function registerAddToAll(app) {
     const added = [];
     const already = [];
     const failed = [];
+    const skipped = [];
 
     for (const ch of channels) {
+      if (SKIP.has(ch.name.toLowerCase())) {
+        skipped.push(`#${ch.name}`);
+        continue;
+      }
       try {
         // The bot has to be in a channel before it can invite people to it
         if (!ch.is_member) await client.conversations.join({ channel: ch.id });
@@ -72,6 +86,7 @@ module.exports = function registerAddToAll(app) {
       `Added to ${added.length}: ${added.join(', ') || '—'}`,
       `Already in ${already.length}: ${already.join(', ') || '—'}`,
     ];
+    if (skipped.length) lines.push(`Skipped (on the skip list): ${skipped.join(', ')}`);
     if (failed.length) lines.push(`Failed ${failed.length}: ${failed.join(', ')}`);
 
     await say(lines.join('\n'));
