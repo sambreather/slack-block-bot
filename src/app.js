@@ -118,6 +118,10 @@ function allowedPartnersOf(userId) {
   return ALLOWED_PAIRS.filter((p) => p.includes(userId)).map((p) => (p[0] === userId ? p[1] : p[0]));
 }
 
+// Whole conversations (e.g. a group DM) whose messages are never held during team blocks.
+// Railway variable ALLOW_CHANNELS: conversation IDs separated by commas.
+const ALLOWED_CHANNELS = new Set((process.env.ALLOW_CHANNELS || '').split(',').map((x) => x.trim()).filter(Boolean));
+
 // DMs paused with "/block pause" for the rest of the current team block.
 function activePausedDm(channelId, now = new Date()) {
   const e = store.pausedDms()[channelId];
@@ -595,7 +599,7 @@ async function handleMessage(event, body) {
   const sender = store.getUser(event.user);
   if (isUrgent(event)) return handleUrgent(event, body, sender);
   let team = decide(event, { now, isAuthorisedSender: !!sender });
-  if ((team.action === 'hold' || team.action === 'nudge') && (activePausedDm(event.channel) || await isAllowedDm(event, body))) {
+  if ((team.action === 'hold' || team.action === 'nudge') && (ALLOWED_CHANNELS.has(event.channel) || activePausedDm(event.channel) || await isAllowedDm(event, body))) {
     team = { action: 'ignore' }; // allowed pair: team block doesn't apply to this DM
   }
 
